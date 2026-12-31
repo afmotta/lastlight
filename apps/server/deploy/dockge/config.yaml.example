@@ -1,0 +1,38 @@
+# Copy to <stack>/instance/config.yaml. Overrides config/default.yaml.
+
+# With approval required, a repo gets no work until it is listed here (or
+# approved in the dashboard), even if the GitHub App is installed on it.
+requireRepoApproval: true
+managedRepos: []
+#  - owner/repo
+
+# OpenCode Go subscription, key in OPENCODE_GO_API_KEY. It is a custom provider
+# because the built-in `opencode` one is the pay-as-you-go Zen endpoint. Go
+# requires a client name and a session id on each request.
+# To use another provider, drop this block and the models below.
+providers:
+  opencode-go-sub:
+    displayName: OpenCode Go
+    baseUrl: https://opencode.ai/inference/go/openai/v1
+    api: openai-completions
+    envKey: OPENCODE_GO_API_KEY
+    fastModel: glm-5.3-flash
+    sampleModel: glm-5.3
+    contextWindow: 200000
+    maxTokens: 32000
+    sessionHeader: x-opencode-session
+    headers:
+      user-agent: lastlight/0.58.0
+
+# The review-* defaults are Anthropic models, so they must be overridden too.
+models:
+  default: opencode-go-sub/glm-5.3
+  review-survey: opencode-go-sub/glm-5.3-flash
+  review-triage: opencode-go-sub/glm-5.3-flash
+  classifier: opencode-go-sub/glm-5.3-flash
+  screener: opencode-go-sub/glm-5.3-flash
+
+# By default Dependabot/Renovate PRs that pass the checks are merged
+# automatically. Remove this to allow it.
+disabled:
+  workflows: [dependabot-pr-merge]

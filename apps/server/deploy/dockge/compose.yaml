@@ -1,0 +1,217 @@
+# Last Light as a Dockge stack: published images + Tailscale ingress.
+# Derived from apps/server/docker-compose.yml (v0.58.0). When upgrading, diff
+# that file between releases and carry service changes over here.
+# Setup steps: README.md beside this file.
+
+# The harness spawns sandboxes on `lastlight_*` networks and volumes, so this
+# project name must not change.
+name: lastlight
+
+x-firewall-volumes: &firewall-volumes
+  - type: volume
+    source: agent-data
+    target: /app/data/proxy
+    read_only: true
+    volume:
+      subpath: proxy/firewall
+
+x-after-init: &after-init
+  egress-init:
+    condition: service_completed_successfully
+
+services:
+  # One-shot: the harness starts sandboxes by fixed local image names, so pull
+  # the release's images and tag them. Skips the download once present.
+  sandbox-images:
+    image: docker:29-cli
+    restart: "no"
+    network_mode: none # pulls are done by the daemon, over the socket
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      TAG: ${LASTLIGHT_TAG:-v0.58.0}
+      QA: ${LASTLIGHT_QA_IMAGE:-false}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        images=lastlight-sandbox
+        if [ "$$QA" = true ]; then images="$$images lastlight-sandbox-qa"; fi
+        for i in $$images; do
+          ref="ghcr.io/nearform/$$i:$$TAG"
+          docker image inspect "$$ref" >/dev/null 2>&1 || docker pull "$$ref"
+          docker tag "$$ref" "$$i:latest"
+        done
+
+  agent:
+    image: ghcr.io/nearform/lastlight-agent:${LASTLIGHT_TAG:-v0.58.0}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8644:8644"
+    dns: [8.8.8.8, 1.1.1.1]
+    volumes:
+      - ./instance:/app/instance:ro
+      - agent-data:/app/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    env_file:
+      - ./instance/secrets/.env
+    environment:
+      NODE_OPTIONS: --max-old-space-size=1800
+    mem_limit: 2g
+    memswap_limit: 2g
+    depends_on:
+      sandbox-images:
+        condition: service_completed_successfully
+    networks: [internal]
+
+  # Tailnet only: https://<host>.<tailnet>.ts.net (dashboard + API).
+  # Public (Funnel): https://<host>.<tailnet>.ts.net:8443/webhooks/github
+  tailscale:
+    image: tailscale/tailscale:v1.106.6
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_AUTH_ONCE: "true"
+      TS_HOSTNAME: ${TS_HOSTNAME:-lastlight}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
+    configs:
+      - source: tailscale-serve
+        target: /config/serve.json
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    networks: [internal]
+
+  egress-init:
+    image: ghcr.io/nearform/lastlight-agent:${LASTLIGHT_TAG:-v0.58.0}
+    restart: "no"
+    env_file:
+      - ./instance/secrets/.env
+    volumes:
+      - ./instance:/app/instance:ro
+      - agent-data:/app/data
+    command:
+      ["node", "-e",
+       "const c=require('/app/dist/config/config.js').loadConfig();const m=require('/app/dist/sandbox/egress-firewall-config.js');const d=c.stateDir;m.writeEgressFirewallConfigs(d);m.writeOtelCollectorConfig(d,{active:c.otel.enabled&&c.otel.forwardToSandbox});require('/app/dist/sandbox/model-gateway.js').writeModelGatewayConfig(d,process.env,c.sandbox).catch((e)=>{console.error(e.message);process.exit(1)})"]
+    depends_on: [agent]
+
+  coredns-strict:
+    image: coredns/coredns:1.11.3
+    restart: unless-stopped
+    command: ["-conf", "/app/data/proxy/Corefile.strict"]
+    volumes: *firewall-volumes
+    depends_on: *after-init
+    networks:
+      sandbox-strict:
+        ipv4_address: 172.30.1.10
+
+  coredns-open:
+    image: coredns/coredns:1.11.3
+    restart: unless-stopped
+    command: ["-conf", "/app/data/proxy/Corefile.open"]
+    volumes: *firewall-volumes
+    depends_on: *after-init
+    networks:
+      sandbox-open:
+        ipv4_address: 172.30.2.11
+
+  nginx-egress-strict:
+    image: nginx:alpine
+    restart: unless-stopped
+    command: ["nginx", "-c", "/app/data/proxy/nginx-strict.conf", "-g", "daemon off;"]
+    volumes: *firewall-volumes
+    depends_on: *after-init
+    networks:
+      sandbox-strict:
+        ipv4_address: 172.30.1.20
+      proxy-egress: {}
+
+  nginx-egress-open:
+    image: nginx:1.31-alpine
+    restart: unless-stopped
+    command: ["nginx", "-c", "/app/data/proxy/nginx-open.conf", "-g", "daemon off;"]
+    volumes: *firewall-volumes
+    depends_on: *after-init
+    networks:
+      sandbox-open:
+        ipv4_address: 172.30.2.21
+      proxy-egress: {}
+
+  # Holds the model API key so sandboxes never do.
+  model-gateway:
+    image: nginx:1.31-alpine
+    restart: unless-stopped
+    command: ["nginx", "-c", "/app/data/proxy/model-gateway.conf", "-g", "daemon off;"]
+    volumes:
+      - type: volume
+        source: agent-data
+        target: /app/data/proxy
+        read_only: true
+        volume:
+          subpath: proxy/gateway
+    depends_on: *after-init
+    networks:
+      sandbox-strict:
+        ipv4_address: 172.30.1.40
+      sandbox-open:
+        ipv4_address: 172.30.2.40
+      proxy-egress: {}
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.115.0
+    restart: unless-stopped
+    mem_limit: 512m
+    command: ["--config=/app/data/proxy/otel-collector.yaml"]
+    volumes:
+      - type: volume
+        source: agent-data
+        target: /app/data/proxy
+        read_only: true
+        volume:
+          subpath: proxy/otel
+    depends_on: *after-init
+    networks:
+      sandbox-strict:
+        ipv4_address: 172.30.1.30
+      sandbox-open:
+        ipv4_address: 172.30.2.30
+      proxy-egress: {}
+
+configs:
+  tailscale-serve:
+    # $$ keeps TS_CERT_DOMAIN for the Tailscale container to fill in.
+    content: |
+      {
+        "TCP": { "443": { "HTTPS": true }, "8443": { "HTTPS": true } },
+        "Web": {
+          "$${TS_CERT_DOMAIN}:443": {
+            "Handlers": { "/": { "Proxy": "http://agent:8644" } }
+          },
+          "$${TS_CERT_DOMAIN}:8443": {
+            "Handlers": {
+              "/webhooks/github": { "Proxy": "http://agent:8644/webhooks/github" }
+            }
+          }
+        },
+        "AllowFunnel": { "$${TS_CERT_DOMAIN}:8443": true }
+      }
+
+volumes:
+  agent-data:
+  tailscale-state:
+
+networks:
+  internal:
+  sandbox-strict:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.1.0/24
+          ip_range: 172.30.1.128/25
+  sandbox-open:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.2.0/24
+          ip_range: 172.30.2.128/25
+  proxy-egress:
